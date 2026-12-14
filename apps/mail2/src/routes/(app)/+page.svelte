@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { ask } from '#lib/confirm.svelte.ts';
 	import { meetName } from '#lib/brand';
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { browser } from '$app/env';
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -11,7 +11,7 @@
 	import { loadTrix } from '#lib/compose/trix';
 	import { isMeetGroupId, meetingJoinPath } from '@zaur/mail-core/utils/meet';
 	import { switchAccount, whoami } from '../session.remote';
-	import { mailboxes, sharedMailboxes, threads, thread, quota, bulk, emptyFolder, labelCounts, copyAttachments,
+	import { mailboxes, sharedMailboxes, threads, thread, threadRoll, quota, bulk, emptyFolder, filterCounts, copyAttachments,
 		type BulkAction, type ListFilter, search as searchRemote
 	} from '../mail.remote';
 	import { cancelScheduled } from '../compose.remote';
@@ -19,7 +19,7 @@
 	import { contactDisplayName } from '@zaur/mail-core';
 	import TopBar from '#lib/components/mail/TopBar.svelte';
 	import PhoneMailBar from '#lib/components/mail/PhoneMailBar.svelte';
-	import { getShell } from '#lib/shell.svelte.ts';
+	import { getShell, useShellSide } from '#lib/shell.svelte.ts';
 	import Sidebar from '#lib/components/mail/Sidebar.svelte';
 	import MailList from '#lib/components/mail/MailList.svelte';
 	import Reader from '#lib/components/mail/Reader.svelte';
@@ -30,6 +30,7 @@
 	import { buildRowGroups, selectedEmailIds } from '#lib/mail/rows';
 	import { acceptsMoves, mailboxOfUrl } from '#lib/mail/folders';
 	import { announce, onAccountChange, prefNotSaved } from '#lib/accounts';
+	import { toggleSelection } from '#lib/mail/selection';
 	import { patchQuery, readerThread } from '#lib/mail/reader-thread.svelte.ts';
 	import { backLayer, inOrder } from '#lib/back-layer.svelte.ts';
 	import {
@@ -41,7 +42,7 @@
 		DEFAULT_PREFS
 	} from '#lib/settings.svelte.ts';
 	import { accountPrefs, identities, setAccountPrefs } from '../settings.remote';
-	import { openingPosition, type AnchorRect } from '#lib/compose/layout';
+	import { autoHeight, besideLetter, openingPosition, type AnchorRect } from '#lib/compose/layout';
 	import { draftSeed } from '#lib/compose/quote';
 	import { compose } from '#lib/compose/store.svelte.ts';
 	import { viewport } from '#lib/viewport.svelte.ts';
@@ -64,10 +65,14 @@
 	let topBar = $state<ReturnType<typeof TopBar> | null>(null);
 	let phoneBar = $state<ReturnType<typeof PhoneMailBar> | null>(null);
 	let statusLine = $state<ReturnType<typeof StatusLine> | null>(null);
+	let mailList = $state<ReturnType<typeof MailList> | null>(null);
 	const defaultFilter = (): ListFilter => (prefs.unseenByDefault ? 'unseen' : 'all');
 	let listFilter = $state<ListFilter>(defaultFilter());
 	let cursorId = $state<string | null>(null);
 	let selection = $state<Set<string>>(new Set());
+	// Select can reveal the boxes before the first tick. Replacing the set
+	// (including a folder change or clearing the last tick) ends that override.
+	let selecting = $derived(selection.size > 0);
 	// The app column is the layout's; floating compose panels are placed against it.
 	const shell = getShell()!;
 	const rootEl = $derived(shell.frame);
@@ -84,6 +89,15 @@
 	let mainEl = $state<HTMLElement | null>(null);
 
 	const sidebarVisible = $derived(viewport.compact ? drawerOpen : prefs.sidebarOpen);
+
+	// Mail's New action, drawn by the shell where every section's is. From the
+	// drawer it shuts the drawer first: the draft opens over the list, not under a scrim.
+	useShellSide(shell, undefined, () => ({
+		label: 'New message',
+		icon: 'compose',
+		key: 'c',
+		run: () => (drawerOpen ? void drawer.hide().then(() => openCompose()) : openCompose())
+	}));
 
 	function toggleSidebar() {
 		if (!viewport.compact) setPref('sidebarOpen', !prefs.sidebarOpen);
@@ -112,7 +126,7 @@
 
 	// A thread on a phone is a screen with its own way back; the section tabs step out with the list.
 	$effect(() => {
-		shell.tabs = !openThreadId;
+		shell.tabs = !openThreadId && !selecting;
 		return () => (shell.tabs = true);
 	});
 
@@ -143,17 +157,8 @@
 
 	function setFilter(value: ListFilter) {
 		listFilter = value;
+		selection = new Set();
 		cursorId = null;
-	}
-
-	/**
-	 * A label picked in the sidebar is a view you want to see: the filter the
-	 * list header hides during a search, so the search goes, and so does the drawer.
-	 */
-	function pickLabel(value: ListFilter) {
-		setFilter(value);
-		void drawer.hide();
-		if (searchQuery) runSearch('');
 	}
 
 	function runSearch(next: string) {
@@ -366,14 +371,14 @@
 			.catch(() => {});
 	}
 
-	const labelCountsResource = $derived(
-		session && activeMailbox ? labelCounts({ mailboxId: activeMailbox.id, account }) : undefined
+	const countsResource = $derived(
+		session && activeMailbox ? filterCounts({ mailboxId: activeMailbox.id, account }) : undefined
 	);
 	// Whatever moves a folder's unread count moves its labels' too, and every
 	// path that changes one (push, a read, a move) refreshes the folder list.
 	$effect(() => {
 		if (!mailboxList) return;
-		untrack(() => void labelCountsResource?.refresh());
+		untrack(() => void countsResource?.refresh());
 	});
 
 	/** Whichever of the two is driving the list right now. */
@@ -415,6 +420,13 @@
 
 	const flatRows = $derived((rowGroups ?? []).flatMap((group) => group.rows));
 	const flatRowIds = $derived(flatRows.map((row) => row.threadId));
+
+	$effect(() => {
+		if (!rowGroups || !selection.size) return;
+		const ids = new Set(flatRowIds);
+		const visible = new Set([...selection].filter((id) => ids.has(id)));
+		if (visible.size !== selection.size) selection = visible;
+	});
 
 	// --- compose ---
 
@@ -477,15 +489,43 @@
 	});
 
 	/**
+	 * A reply to the conversation in the reader. The reader is not reloaded under
+	 * the eye, so a push that says mail changed only asks who has written in it;
+	 * what is not on screen yet is offered, and shown when asked for. Your own
+	 * messages are not news to you, and drafts are not in the roll at all.
+	 */
+	let rollFor = $state<string | null>(null);
+	const rollResource = $derived(
+		session && openThreadId && rollFor === openThreadId ? threadRoll({ threadId: openThreadId, account }) : undefined
+	);
+	const arrived = $derived.by(() => {
+		const shown = threadResource?.current;
+		const roll = rollResource?.current;
+		if (!shown || !roll) return null;
+		const have = new Set(shown.map((message) => message.id));
+		const fresh = roll.filter((message) => !have.has(message.id) && !myEmails.has(message.from.email.trim().toLowerCase()));
+		if (fresh.length === 0) return null;
+		const one = fresh.length === 1 ? fresh[0]! : null;
+		return { count: fresh.length, from: one ? one.from.name || one.from.email || null : null };
+	});
+
+	/**
 	 * Push (the layout's stream): Stalwart tells us what changed, we re-run the
 	 * queries that cover it. The thread in the reader is deliberately not
 	 * refreshed on every Email change — the pane you are reading should not
-	 * reflow under you — but a mailbox you are looking at should show mail as
-	 * it lands.
+	 * reflow under you; a reply to it is announced instead (`arrived`) — but a
+	 * mailbox you are looking at should show mail as it lands.
 	 */
 	$effect(() =>
 		shell.onLive(({ email, mailbox, contact }) => {
-			if (email) void listResource?.refresh();
+			if (email) {
+				void listResource?.refresh();
+				// The open conversation: asked who has written in it, not reloaded.
+				if (openThreadId) {
+					if (rollFor === openThreadId) void rollResource?.refresh();
+					else rollFor = openThreadId;
+				}
+			}
 			if (mailbox) {
 				void mailboxesResource?.refresh();
 				void sharedResource?.refresh();
@@ -551,8 +591,17 @@
 			anchor ? inFrame(anchor) : newMessageAnchor(),
 			rootW,
 			rootH,
-			compose.openPanels().length
+			compose.openPanels().length,
+			undefined,
+			autoHeight(rootH)
 		);
+	}
+
+	/** A reply opens beside the letter it answers, where the shell has the room. */
+	function replyPosition() {
+		const position = panelPosition();
+		const letter = document.querySelector('.z-letter-head')?.getBoundingClientRect();
+		return position && letter ? besideLetter(position, inFrame(letter).left) : position;
 	}
 
 	function openCompose(anchor?: AnchorRect | null) {
@@ -604,8 +653,8 @@
 		mode: 'reply' | 'replyAll' | 'forward',
 		message: MessageDetail
 	) {
-		// Where a new message opens: one place to look for every draft.
-		const position = panelPosition();
+		// Beside the letter it answers; a forward too, which is written with the letter in view.
+		const position = replyPosition();
 		// A forward is sent from your mailbox, so a shared one's files are copied into it first.
 		if (mailAccount && mode === 'forward' && message.attachments.length > 0) {
 			const copied = await copyAttachments({
@@ -765,7 +814,7 @@
 				const stays = (id: string) => !scope.has(id);
 				cursorId = flatRowIds.slice(at + 1).find(stays) ?? flatRowIds.slice(0, at).findLast(stays) ?? null;
 			}
-			if (!threadIds) selection = new Set();
+			if (!threadIds && scope === selection) selection = new Set();
 			void listResource?.refresh();
 			void foldersResource?.refresh();
 			// Without a row the reader's buttons read the thread itself, so it is fetched again.
@@ -868,11 +917,14 @@
 	}
 
 	/**
-	 * The keyboard's half of the row's hover buttons: a selection wins if there
+	 * Keyboard shortcuts follow the list: a selection wins if there
 	 * is one, otherwise the action lands on the row under the cursor.
 	 */
 	function runRowShortcut(action: BulkAction, mailboxId?: string) {
-		if (selection.size > 0) return void runBulk(action, mailboxId);
+		if (selecting) {
+			if (selection.size) void runBulk(action, mailboxId);
+			return;
+		}
 		// No cursor (a phone, or a thread opened by link): the keys act on what is being read.
 		const target = cursorId ?? openThreadId;
 		if (!target) return;
@@ -897,7 +949,7 @@
 	// What the s, i and u keys read: the cursor row, or without a cursor the conversation being read.
 	const cursorRow = $derived(cursorId ? flatRows.find((row) => row.threadId === cursorId) : (openRowState ?? undefined));
 	const archiveTarget = $derived(
-		mailboxList?.find((box) => box.kind === 'archive' && box.id !== activeMailbox?.id) ?? null
+		mailboxList?.find((box) => box.kind === 'archive' && (acrossFolders || box.id !== activeMailbox?.id)) ?? null
 	);
 
 	/**
@@ -992,11 +1044,8 @@
 		if (target) void openRow(target);
 	}
 
-	function toggleSelect(threadId: string) {
-		const next = new Set(selection);
-		if (next.has(threadId)) next.delete(threadId);
-		else next.add(threadId);
-		selection = next;
+	function toggleSelect(threadId: string, range = false) {
+		if (!bulkBusy) selection = toggleSelection(selection, flatRowIds, threadId, range);
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
@@ -1014,7 +1063,9 @@
 			const front = compose.frontPanel();
 			if (front) {
 				event.preventDefault();
-				compose.minimize(front.id);
+				// Out of Focus first: one press steps back one level.
+				if (front.stage === 'maximized' && !viewport.phone) compose.toggleMaximize(front.id);
+				else compose.minimize(front.id);
 				return;
 			}
 		}
@@ -1068,9 +1119,16 @@
 				openCursor();
 				break;
 			case 'x':
+			case 'X': {
 				event.preventDefault();
-				if (cursorId) toggleSelect(cursorId);
+				if (viewport.phone && openThreadId) break;
+				const id = target?.closest<HTMLElement>('[data-row-id]')?.dataset.rowId ?? cursorId ?? flatRowIds[0];
+				if (id) {
+					if (!viewport.phone) cursorId = id;
+					toggleSelect(id, event.shiftKey);
+				}
 				break;
+			}
 			case 's': {
 				event.preventDefault();
 				// Mirrors the bulk bar: act on the majority state of what is targeted.
@@ -1127,11 +1185,14 @@
 				break;
 			case '/':
 				event.preventDefault();
-				if (viewport.phone) void phoneBar?.focusSearch();
-				else topBar?.focusSearch();
+				if (selecting) selection = new Set();
+				void tick().then(() => {
+					if (viewport.phone) void phoneBar?.focusSearch();
+					else if (!mailList?.focusSearch()) topBar?.focusSearch();
+				});
 				break;
 			case 'Escape':
-				if (selection.size > 0) selection = new Set();
+				if (selecting) selection = new Set();
 				else if (searchQuery) runSearch('');
 				break;
 		}
@@ -1142,16 +1203,13 @@
 <!-- A pinned tab says how much is waiting in the inbox, and which folder it is on. -->
 <svelte:head><title>{shell.title(activeMailbox?.name ?? 'Mail')}</title></svelte:head>
 
-<!--
-	A phone reading a thread gets one bar, not two: the reader's own toolbar
-	is taller there and carries everything that screen can do, so the shell's
-	bar steps out. While the list is up, PhoneMailBar is that one bar — folder,
-	filter, search, compose and, once something is selected, the bulk actions —
-	and TopBar hides the shell header below `md` so the two never stack.
--->
+<!-- The phone shows one header at a time: the reader, the selection, or PhoneMailBar. -->
+<!-- Wherever the sidebar is a column (from 1024px, open) there is no bar at all:
+     the sidebar names the place and carries the sections, and the search field
+     stands over the list. The header returns when the sidebar is shut or a drawer. -->
 <TopBar
 	bind:this={topBar}
-	class={openThreadId ? 'max-md:hidden' : ''}
+	class="{openThreadId ? 'max-md:hidden' : ''} {prefs.sidebarOpen ? 'lg:hidden' : ''}"
 	{searchQuery}
 	onSearch={runSearch}
 	mailboxes={mailboxList}
@@ -1175,7 +1233,7 @@
 	{#if !openThreadId}
 		<PhoneMailBar
 			bind:this={phoneBar}
-			mailboxes={mailboxList}
+			class={selecting ? 'hidden' : ''}
 			{activeMailbox}
 			sidebarOpen={drawerOpen}
 			onToggleSidebar={toggleSidebar}
@@ -1183,11 +1241,7 @@
 			onSearch={runSearch}
 			filter={listFilter}
 			onFilter={setFilter}
-			rows={flatRows}
-			{selection}
-			onSetSelection={(ids) => (selection = ids)}
-			onBulk={(action, mailboxId) => void runBulk(action, mailboxId)}
-			busy={bulkBusy}
+			counts={countsResource?.current}
 			onNewMessage={(anchor) => openCompose(anchor)}
 		/>
 	{/if}
@@ -1195,7 +1249,7 @@
 		bind:this={mainEl}
 		class="z-shell relative min-h-0 flex-1"
 		data-sidebar={sidebarVisible ? 'open' : 'closed'}
-		style:--z-list-w="{prefs.listWidth}px"
+		style:--z-list-w={prefs.listWidth === DEFAULT_PREFS.listWidth ? undefined : `${prefs.listWidth}px`}
 	>
 		{#if sidebarVisible}
 			<!-- Below 1024px the sidebar leaves the grid and slides over the
@@ -1219,7 +1273,7 @@
 				data-drawer
 				role={viewport.compact ? 'dialog' : undefined}
 				aria-label={viewport.compact ? 'Mailboxes' : undefined}
-				class="{drawerOpen ? '' : 'max-lg:hidden'} max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-50 max-lg:w-[280px] max-lg:max-w-[85%] max-lg:shadow-[var(--z-shadow-panel)]"
+				class="{drawerOpen ? '' : 'max-lg:hidden'} min-h-0 max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-50 max-lg:w-[280px] max-lg:max-w-[85%] max-lg:shadow-[var(--z-shadow-panel)]"
 			>
 				<Sidebar
 					mailboxes={mailboxesResource?.current ?? undefined}
@@ -1227,11 +1281,7 @@
 					activeAccount={mailAccount}
 					activeMailboxId={selectedMailboxId}
 					onSelectMailbox={selectMailbox}
-					filter={listFilter}
-					onFilter={pickLabel}
-					labelCounts={labelCountsResource?.current}
 					onClose={viewport.compact ? () => drawer.hide() : undefined}
-					onNewMessage={() => void drawer.hide().then(() => openCompose())}
 					onDropThread={mailAccount
 						? undefined
 						: (mailboxId, threadId) => void runBulk('move', mailboxId, selection.has(threadId) ? undefined : [threadId])}
@@ -1240,7 +1290,10 @@
 		{/if}
 
 		<MailList
+			bind:this={mailList}
 			class={openThreadId ? 'max-md:hidden' : ''}
+			showSearch={prefs.sidebarOpen}
+			onSearch={runSearch}
 			{searchQuery}
 			onClearSearch={() => runSearch('')}
 			mailbox={activeMailbox}
@@ -1251,43 +1304,51 @@
 			hasMore={listData?.hasMore ?? false}
 			onLoadMore={loadMore}
 			{searchAll}
-			onSearchAll={(all) => (searchAll = all)}
+			onSearchAll={(all) => {
+				searchAll = all;
+				selection = new Set();
+			}}
 			filter={listFilter}
+			counts={countsResource?.current}
 			{cursorId}
 			{openThreadId}
 			{selection}
+			{selecting}
+			onStartSelection={() => (selecting = true)}
 			onFilter={setFilter}
 			onSetSelection={(ids) => (selection = ids)}
 			onToggleSelect={toggleSelect}
 			onOpen={(threadId) => void openRow(threadId)}
-			onBulk={(action, mailboxId, threadIds) => void runBulk(action, mailboxId, threadIds)}
+			onBulk={(action, mailboxId) => void runBulk(action, mailboxId)}
 			busy={bulkBusy}
 			onRetry={() => listResource?.refresh()}
 			onNewMessage={(anchor) => openCompose(anchor)}
 			onEmpty={() => void emptyOpenFolder()}
 		/>
 
-		<Splitter width={prefs.listWidth} onResize={setListWidth} onReset={resetListWidth} />
+		<Splitter width={prefs.listWidth} min={LIST_MIN} max={LIST_MAX} onResize={setListWidth} onReset={resetListWidth} />
 
 		<Reader
 			class={openThreadId ? '' : 'max-md:hidden'}
 			messages={threadResource?.current}
+			preview={openListRow}
+			busy={bulkBusy}
 			loading={threadResource?.loading ?? false}
 			error={threadResource?.error}
 			onRetry={() => threadResource?.refresh()}
+			onShowKeys={() => statusLine?.showKeys()}
 			onCompose={openReply}
 			onBack={viewport.phone ? () => reader.close() : undefined}
 			onAction={(action, mailboxId) =>
 				openThreadId && void runBulk(action, mailboxId, [openThreadId])}
 			threadState={openRowState}
-			mailboxKind={activeMailbox?.kind ?? null}
-			{archiveTarget}
+			source={acrossFolders ? null : activeMailbox}
 			mailboxes={mailboxList}
-			currentMailboxId={activeMailbox?.id ?? null}
-			inTrash={activeMailbox?.kind === 'trash'}
 			onCancelSend={mailAccount ? undefined : (message) => void cancelSend(message)}
 			shared={activeShared}
 			{myEmails}
+			{arrived}
+			onShowArrived={() => threadResource?.refresh()}
 		/>
 	</main>
 
@@ -1299,7 +1360,9 @@
 	<ComposeDock />
 {/if}
 
+<!-- The status line itself is gone; what stays of it is the sheet of keys behind `?`. -->
 <StatusLine
+	bare
 	bind:this={statusLine}
 	mailboxName={activeMailbox?.name ?? null}
 	unseen={activeMailbox?.unread ?? 0}
