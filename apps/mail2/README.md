@@ -364,6 +364,7 @@ Stalwart's first path segments are `jmap`, `dav`, `.well-known`, `auth`,
 From Stalwart 1.3, `book`, `poll`, `rsvp` and `video` hold its public booking,
 poll, invitation-reply and video-join pages (the reply page was `calendar/rsvp`
 before), and those pages load more assets (fonts, translations) under `/ui-`.
+Production routes all of these to Stalwart since its upgrade to 1.3.1 on 2026-12-17.
 Mail's own routes clashed on three of them, so they moved:
 
 | Was | Now |
@@ -1944,7 +1945,17 @@ to the right one.
 event: the editor's **Video call** switch writes a join link into the
 location (`createMeetingUrl`, shared with 1.0 from
 `@zaur/mail-core/utils/meet`), and the day's agenda shows **Join** on it.
-Links from either app join the same room from the other.
+Links from either app join the same room from the other. A booking or poll
+made on Stalwart's own pages (`/book`, `/poll`) puts its call in the location
+as `{server}/video/{token}` instead, a signed link that redirects to the room
+(`/meet/{room}`, as Zaur Meet is the server's default video provider) while the
+call is on; `meetingJoinHref` gives Join that link as it is, since the room is
+not in the event. A poll keeps its place as the location and writes the link
+as iCalendar `CONFERENCE`, which JMAP gives as a virtual location:
+`mapCalendarEvent` puts the first web link there (one marked for video first)
+in `conference`, and Join falls back on it, as it does for a conference link
+in an invitation from another app. The editor's switch still reads only the
+location.
 
 - **Outside the `(app)` gate.** A guest with the link has no account: the
   lobby asks for a name, and `joinCall` (`meet.remote.ts`) mints a token as
@@ -2049,7 +2060,7 @@ Keys: `m` mic, `v` camera, `h` hand, `p` people. Env: `LIVEKIT_URL`,
   file on its way is in.
 - **The server's hourly allowance is waited out, not failed.** Stalwart takes
   only so much from one account in a window (`uploadQuota`/`maxUploadCount` per
-  `uploadTtl`: 1 GiB or 1000 files an hour on mail.zaur.app, windows on the hour;
+  `uploadTtl`: 25 GiB or 1000 files an hour on mail.zaur.app, windows on the hour;
   a refused upload counts too). `/z/upload` turns its 429 into a sentence and a
   `retryAt`, the start of the next window (`UPLOAD_WINDOW_SECONDS`, 3600, should
   the ttl change), and the queue puts the file back first, says when it carries
